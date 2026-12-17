@@ -9,18 +9,28 @@ import sqlite3
 import subprocess
 import tempfile
 import time
+import unicodedata
 from pathlib import Path
 from urllib.parse import quote
 from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import HTMLResponse
+from starlette.middleware.sessions import SessionMiddleware
 
 DATA_DIRECTORY = Path(os.getenv("MINIGIT_DATA", "data")).resolve()
 REPOSITORY_DIRECTORY = DATA_DIRECTORY / "repositories"
 DATABASE_PATH = DATA_DIRECTORY / "minigit.sqlite3"
-SESSION_SECRET = os.getenv("MINIGIT_SECRET", "development-secret-change-me").encode()
-VALID_NAME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,39}$")
+SESSION_SECRET = secrets.token_bytes(32)
+SESSION_MAX_AGE = 24 * 60 * 60
 USERNAME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 app = FastAPI(title="MiniGit", description="Minimal self-hosted Git service")
+app.add_middleware(
+    SessionMiddleware,
+    secret_key=SESSION_SECRET,
+    session_cookie="minigit_session",
+    max_age=SESSION_MAX_AGE,
+    same_site="lax",
+    https_only=False,
+)
 
 
 def connect():
@@ -46,43 +56,21 @@ def hash_password(password):
     return hashlib.sha256(password.encode("utf-8")).hexdigest()
 
 
-def set_session(response, user_id):
-    session_payload = f"{user_id}:{int(time.time())+1209600}"
-    signature = hmac.new(
-        SESSION_SECRET, session_payload.encode(), hashlib.sha256
-    ).hexdigest()
-    response.set_cookie(
-        "minigit_session",
-        base64.urlsafe_b64encode(f"{session_payload}:{signature}".encode())
-        .decode()
-        .rstrip("="),
-        httponly=True,
-        samesite="lax",
-        secure=os.getenv("MINIGIT_COOKIE_SECURE") == "1",
-        max_age=1209600,
-    )
+def set_session(request, user_id):
+    request.session.clear()
+    request.session["user_id"] = user_id
 
 
 def session_user(request):
     try:
-        cookie_value = request.cookies["minigit_session"]
-        decoded_cookie = base64.urlsafe_b64decode(
-            cookie_value + "=" * (-len(cookie_value) % 4)
-        ).decode()
-        user_id, expires_at, signature = decoded_cookie.split(":", 2)
-        session_payload = f"{user_id}:{expires_at}"
-        if int(expires_at) < time.time() or not hmac.compare_digest(
-            signature,
-            hmac.new(
-                SESSION_SECRET, session_payload.encode(), hashlib.sha256
-            ).hexdigest(),
-        ):
+        user_id = request.session.get("user_id")
+        if user_id is None:
             return None
         with connect() as database:
             return database.execute(
                 "SELECT * FROM users WHERE id=?", (int(user_id),)
             ).fetchone()
-    except (KeyError, ValueError, UnicodeError):
+    except (AttributeError, TypeError, ValueError):
         return None
 
 
@@ -120,9 +108,21 @@ def require(request):
 
 
 def valid_name(name):
-    if not VALID_NAME_PATTERN.fullmatch(name) or name in (".", ".."):
+    valid_characters = all(
+        unicodedata.category(character)[0] in {"L", "N", "M"}
+        or character in "._-"
+        for character in name
+    )
+    starts_with_letter_or_number = bool(name) and unicodedata.category(name[0])[0] in {"L", "N"}
+    if (
+        not 1 <= len(name) <= 40
+        or not starts_with_letter_or_number
+        or not valid_characters
+        or name in (".", "..")
+    ):
         raise HTTPException(
-            422, "Use 1-40 letters, numbers, dots, dashes, or underscores"
+            422,
+            "Use 1-40 Unicode letters or numbers, with dots, dashes, and underscores allowed after the first character",
         )
     return name
 
@@ -168,7 +168,7 @@ async def register(request: Request, response: Response):
             database.commit()
         except sqlite3.IntegrityError:
             raise HTTPException(409, "Username already taken")
-    set_session(response, cursor.lastrowid)
+    set_session(request, cursor.lastrowid)
     return {"id": cursor.lastrowid, "username": username}
 
 
@@ -189,12 +189,13 @@ async def login(request: Request, response: Response):
     )
     if not is_valid:
         raise HTTPException(401, "Incorrect username or password")
-    set_session(response, user["id"])
+    set_session(request, user["id"])
     return {"id": user["id"], "username": user["username"]}
 
 
 @app.post("/api/logout")
-def logout(response: Response):
+def logout(request: Request, response: Response):
+    request.session.clear()
     response.delete_cookie("minigit_session")
     return {"ok": True}
 
@@ -899,8 +900,8 @@ def home():
 PAGE = r"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>MiniGit</title>
 <style>
-:root{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:#1f2328;background:#fff;font-size:14px}*{box-sizing:border-box}body{margin:0}button,input,textarea,select{font:inherit}button{cursor:pointer}.top{height:56px;border-bottom:1px solid #d1d9e0;display:flex;align-items:center;gap:14px;padding:0 max(calc((100vw - 1280px)/2),24px);background:#f6f8fa}.logo{font-weight:700;font-size:19px;color:#1f2328;cursor:pointer}.search{width:min(360px,35vw);padding:7px 10px;border:1px solid #d1d9e0;border-radius:6px;background:white}.right{margin-left:auto;display:flex;gap:8px;align-items:center}.button{padding:6px 10px;border:1px solid #d1d9e0;border-radius:6px;background:#f6f8fa;color:#1f2328}.button:hover{background:#eaeef2}.primary{background:#1f883d;color:white;border-color:#1f883d}.primary:hover{background:#1a7f37}.danger{color:#cf222e}.layout{max-width:1280px;margin:24px auto;padding:0 24px}.muted{color:#656d76}.hidden{display:none!important}.auth{max-width:420px;margin:70px auto;border:1px solid #d1d9e0;border-radius:8px;padding:28px}.auth input,.field{display:block;width:100%;padding:10px;margin:10px 0;border:1px solid #d1d9e0;border-radius:6px}.repo-layout{display:grid;grid-template-columns:260px minmax(0,1fr);gap:32px}.sidebar{border-right:1px solid #d8dee4;padding-right:20px}.repo-card{padding:14px 0;border-bottom:1px solid #d8dee4}.repo-card a,.link{color:#0969da;cursor:pointer;text-decoration:none}.repo-card a:hover,.link:hover{text-decoration:underline}.repo-head{display:flex;align-items:center;gap:12px;border-bottom:1px solid #d8dee4;padding-bottom:14px}.repo-head h1{font-size:21px;font-weight:500;margin:0}.repo-head .spacer{flex:1}.tabs{display:flex;gap:24px;border-bottom:1px solid #d8dee4;margin:12px 0 10px}.tab{padding:10px 2px;color:#656d76;cursor:pointer}.tab.active{color:#1f2328;border-bottom:2px solid #fd8c73;font-weight:600}.panel{border:1px solid #d1d9e0;border-radius:6px;margin:12px 0;overflow:hidden}.panel-title{background:#f6f8fa;padding:12px 16px;border-bottom:1px solid #d1d9e0}.entry{display:flex;gap:12px;padding:10px 16px;border-bottom:1px solid #eaeef2}.entry:last-child{border-bottom:0}.entry .file-name{color:#0969da;cursor:pointer;flex:1}.entry .file-name:hover{text-decoration:underline}.crumb{margin:12px 0}.code{font:13px ui-monospace,SFMono-Regular,Consolas,monospace;white-space:pre;overflow:auto;padding:18px;margin:0;background:#fff;line-height:1.6}.editor{width:100%;min-height:420px;font:13px ui-monospace,Consolas,monospace;padding:16px;border:0;resize:vertical}.commit{padding:10px 16px;border-bottom:1px solid #eaeef2}.commit:last-child{border:0}.token{display:flex;align-items:center;gap:16px;padding:14px;border-bottom:1px solid #eaeef2}.token .spacer{flex:1}.flash{padding:12px;border-radius:6px;background:#ddf4ff;margin:12px 0}.error{background:#ffebe9;color:#cf222e}.modal{position:fixed;inset:0;background:#0006;display:grid;place-items:center}.modal>div{background:white;padding:24px;border-radius:8px;width:min(500px,90vw)}@media(max-width:750px){.repo-layout{grid-template-columns:1fr}.sidebar{border:0;padding:0}.search{display:none}.layout{padding:0 14px}.top{padding:0 14px}}
-</style><style>.context-menu{position:fixed;z-index:1000;min-width:190px;padding:6px;background:#fff;border:1px solid #d1d9e0;border-radius:8px;box-shadow:0 8px 24px #1f232833}.context-menu button{display:block;width:100%;padding:8px 12px;border:0;border-radius:4px;text-align:left;background:#fff;color:#1f2328}.context-menu button:hover{background:#f6f8fa}.context-menu .menu-danger{color:#cf222e}.entry{display:flex;gap:12px;padding:10px 16px;border-bottom:1px solid #eaeef2}.entry:last-child{border-bottom:0}.entry .file-name{color:#0969da;cursor:pointer;flex:1}.entry .file-name:hover{text-decoration:underline}.panel-title{background:#f6f8fa;padding:12px 16px;border-bottom:1px solid #d1d9e0}</style></head><body>
+:root{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:#1f2328;background:#fff;font-size:14px}*{box-sizing:border-box}body{margin:0}button,input,textarea,select{font:inherit}button{cursor:pointer}.top{height:56px;border-bottom:1px solid #d1d9e0;display:flex;align-items:center;gap:14px;padding:0 max(calc((100vw - 1280px)/2),24px);background:#f6f8fa}.logo{font-weight:700;font-size:19px;color:#1f2328;cursor:pointer}.search{width:min(360px,35vw);padding:7px 10px;border:1px solid #d1d9e0;border-radius:6px;background:white}.right{margin-left:auto;display:flex;gap:8px;align-items:center}.button{padding:6px 10px;border:1px solid #d1d9e0;border-radius:6px;background:#f6f8fa;color:#1f2328}.button:hover{background:#eaeef2}.primary{background:#e87500;color:white;border-color:#e87500}.primary:hover{background:#cf6800}.danger{color:#cf222e}.layout{max-width:1280px;margin:24px auto;padding:0 24px}.muted{color:#656d76}.hidden{display:none!important}.auth{max-width:420px;margin:70px auto;border:1px solid #d1d9e0;border-radius:8px;padding:28px}.auth input,.field{display:block;width:100%;padding:10px;margin:10px 0;border:1px solid #d1d9e0;border-radius:6px}.repo-layout{display:grid;grid-template-columns:260px minmax(0,1fr);gap:32px}.sidebar{border-right:1px solid #d8dee4;padding-right:20px}.repo-card{padding:14px 0;border-bottom:1px solid #d8dee4}.repo-card a,.link{color:#e87500;cursor:pointer;text-decoration:none}.repo-card a:hover,.link:hover{text-decoration:underline}.repo-head{display:flex;align-items:center;gap:12px;border-bottom:1px solid #d8dee4;padding-bottom:14px}.repo-head h1{font-size:21px;font-weight:500;margin:0}.repo-head .spacer{flex:1}.repository-page{margin-top:12px}.repository-page .repo-head{gap:8px;padding-bottom:8px}.repository-description{margin:8px 0}.repository-page .tabs{margin:0 0 8px}.repository-page .tab{padding:7px 2px}.tabs{display:flex;gap:24px;border-bottom:1px solid #d8dee4;margin:12px 0 10px}.tab{padding:10px 2px;color:#656d76;cursor:pointer}.tab.active{color:#1f2328;border-bottom:2px solid #e87500;font-weight:600}.panel{border:1px solid #d1d9e0;border-radius:6px;margin:12px 0;overflow:hidden}.panel-title{background:#f6f8fa;padding:12px 16px;border-bottom:1px solid #d1d9e0}.entry{display:flex;gap:12px;padding:10px 16px;border-bottom:1px solid #eaeef2}.entry:last-child{border-bottom:0}.entry .file-name{color:#e87500;cursor:pointer;flex:1}.entry .file-name:hover{text-decoration:underline}.crumb{margin:12px 0}.code{font:13px ui-monospace,SFMono-Regular,Consolas,monospace;white-space:pre;overflow:auto;padding:18px;margin:0;background:#fff;line-height:1.6}.editor{width:100%;min-height:420px;font:13px ui-monospace,Consolas,monospace;padding:16px;border:0;resize:vertical}.commit{padding:10px 16px;border-bottom:1px solid #eaeef2}.commit:last-child{border:0}.token{display:flex;align-items:center;gap:16px;padding:14px;border-bottom:1px solid #eaeef2}.token .spacer{flex:1}.flash{padding:12px;border-radius:6px;background:#ddf4ff;margin:12px 0}.error{background:#ffebe9;color:#cf222e}.modal{position:fixed;inset:0;background:#0006;display:grid;place-items:center}.modal>div{background:white;padding:24px;border-radius:8px;width:min(500px,90vw)}@media(max-width:750px){.repo-layout{grid-template-columns:1fr}.sidebar{border:0;padding:0}.search{display:none}.layout{padding:0 14px}.top{padding:0 14px}}
+</style><style>.context-menu{position:fixed;z-index:1000;min-width:190px;padding:6px;background:#fff;border:1px solid #d1d9e0;border-radius:8px;box-shadow:0 8px 24px #1f232833}.context-menu button{display:block;width:100%;padding:8px 12px;border:0;border-radius:4px;text-align:left;background:#fff;color:#1f2328}.context-menu button:hover{background:#f6f8fa}.context-menu .menu-danger{color:#cf222e}.entry{display:flex;gap:12px;padding:10px 16px;border-bottom:1px solid #eaeef2}.entry:last-child{border-bottom:0}.entry .file-name{color:#e87500;cursor:pointer;flex:1}.entry .file-name:hover{text-decoration:underline}.panel-title{background:#f6f8fa;padding:12px 16px;border-bottom:1px solid #d1d9e0}</style></head><body>
 <header class="top"><div class="logo" onclick="navigate('')">◉ MiniGit</div><input id="search" class="search" placeholder="Find a repository…" oninput="renderRepositoryList()"><div class="right" id="topActions"><button class="button" onclick="showAuth('login')">Sign in</button><button class="button primary" onclick="showAuth('register')">Sign up</button></div></header>
 <div id="root"></div><div id="contextMenu" class="context-menu hidden"></div><div id="modal" class="modal hidden" onclick="if(event.target===this)closeModal()"><div id="modalBody"></div></div>
 <script>
@@ -918,11 +919,11 @@ async function submitAuth(event,mode){event.preventDefault();const form=new Form
 async function signOut(){await api('/api/logout',{method:'POST'});location.reload()}
 function renderRepositoryList(){const filter=(document.getElementById('search')?.value||'').toLowerCase();const items=state.repositories.filter(repo=>(repo.owner+'/'+repo.name+' '+repo.description).toLowerCase().includes(filter));const list=items.map(repo=>`<div class="repo-card"><a onclick="navigate('${escapeHtml(repo.owner)}/${escapeHtml(repo.name)}')"><b>${escapeHtml(repo.name)}</b></a><div class="muted">${repo.private?'Private':'Public'} · ${escapeHtml(repo.description||'No description')}</div></div>`).join('');const target=document.getElementById('repoList');if(target)target.innerHTML=list||'<p class="muted">No repositories found.</p>'}
 function dashboard(){root.innerHTML=`<main class="layout"><div class="repo-layout"><aside class="sidebar">${state.user?'<button class="button primary" style="width:100%" onclick="newRepositoryDialog()">＋ New repository</button>':''}<h3>${state.user?'Your repositories':'Public repositories'}</h3><div id="repoList"></div>${state.user?'<a class="link" onclick="showTokens()">Manage access tokens →</a>':''}</aside><section><div class="repo-head"><div><h1>Repositories</h1><span class="muted">Browse public repositories${state.user?' and your private repositories':''}</span></div></div><div id="allRepos"></div></section></div></main>`;renderRepositoryList();const target=document.getElementById('allRepos');target.innerHTML=state.repositories.map(repo=>`<div class="panel"><div class="entry"><span>📦</span><span class="file-name" onclick="navigate('${escapeHtml(repo.owner)}/${escapeHtml(repo.name)}')"><b>${escapeHtml(repo.owner)}/${escapeHtml(repo.name)}</b></span><span class="muted">${repo.private?'🔒 Private':'Public'}</span></div><div class="entry muted">${escapeHtml(repo.description||'No description provided.')}</div></div>`).join('')||`<p class="muted">${state.user?'No repositories yet. Create one to get started.':'No public repositories are available.'}</p>`}
-function newRepositoryDialog(){document.getElementById('modalBody').innerHTML='<h2>Create a new repository</h2><form onsubmit="createRepository(event)"><label>Repository name<input class="field" name="name" required></label><label>Description<input class="field" name="description" maxlength="500"></label><label><input type="checkbox" name="private" checked> Private repository</label><p><button class="button" type="button" onclick="closeModal()">Cancel</button> <button class="button primary">Create repository</button></p></form>';document.getElementById('modal').classList.remove('hidden')}
+function newRepositoryDialog(){document.getElementById('modalBody').innerHTML='<h2>Create a new repository</h2><form onsubmit="createRepository(event)"><label>Repository name<input class="field" name="name" maxlength="40" placeholder="Letters or numbers, including non-English characters" required></label><label>Description<textarea class="field" name="description" maxlength="500" rows="3" placeholder="Description in any language"></textarea></label><label><input type="checkbox" name="private" checked> Private repository</label><p><button class="button" type="button" onclick="closeModal()">Cancel</button> <button class="button primary">Create repository</button></p></form>';document.getElementById('modal').classList.remove('hidden')}
 function closeModal(){document.getElementById('modal').classList.add('hidden')}
 async function createRepository(event){event.preventDefault();const form=new FormData(event.target);try{const repo=await api('/api/repos',{method:'POST',body:JSON.stringify({name:form.get('name'),description:form.get('description'),private:form.has('private')})});closeModal();await loadRepositories();navigate(repo.owner+'/'+repo.name)}catch(error){alert(error.message)}}
 async function route(){const parts=currentHash().split('/').filter(Boolean);if(!parts.length){state.branch=null;dashboard();return}if(parts.length===1&&parts[0]==='settings'){showTokens();return}if(parts.length<2){dashboard();return}const changedRepository=state.owner!==parts[0]||state.repository!==parts[1];state.owner=parts[0];state.repository=parts[1];if(changedRepository)state.branch=null;state.path=parts.slice(2).join('/');state.filePath=null;state.view='code';await renderRepository()}
-async function renderRepository(){try{const repo=await api(`/api/repos/${encodeURIComponent(state.owner)}/${encodeURIComponent(state.repository)}`);const branchData=await api(`/api/repos/${encodeURIComponent(state.owner)}/${encodeURIComponent(state.repository)}/branches`);state.branches=branchData.branches;state.branch=state.branch||branchData.default;const isOwner=state.user&&state.user.username.toLowerCase()===repo.owner.toLowerCase();root.innerHTML=`<main class="layout"><div class="repo-head"><h1><a class="link" onclick="navigate('${escapeHtml(repo.owner)}')">${escapeHtml(repo.owner)}</a> / <b>${escapeHtml(repo.name)}</b></h1><span class="muted">${repo.private?'🔒 Private':'Public'}</span><span class="spacer"></span>${isOwner?'<button class="button" onclick="newFile()">＋ Add file</button><button class="button danger" onclick="deleteRepository()">Delete</button>':''}<button class="button" onclick="showCloneDialog()">Clone</button></div><p class="muted">${escapeHtml(repo.description||'')}</p><div class="tabs"><div class="tab ${state.view==='code'?'active':''}" onclick="setView('code')">Code</div><div class="tab ${state.view==='commits'?'active':''}" onclick="setView('commits')">Commits</div></div><div id="flash"></div><div id="repoContent"></div></main>`;if(state.view==='commits')await renderCommits();else if(state.filePath)await renderFile(isOwner);else await renderTree(isOwner)}catch(error){root.innerHTML=`<main class="layout"><h2>Repository unavailable</h2><p class="muted">${escapeHtml(error.message)}</p><button class="button" onclick="navigate('')">Back to repositories</button></main>`}}
+async function renderRepository(){try{const repo=await api(`/api/repos/${encodeURIComponent(state.owner)}/${encodeURIComponent(state.repository)}`);const branchData=await api(`/api/repos/${encodeURIComponent(state.owner)}/${encodeURIComponent(state.repository)}/branches`);state.branches=branchData.branches;state.branch=state.branch||branchData.default;const isOwner=state.user&&state.user.username.toLowerCase()===repo.owner.toLowerCase();root.innerHTML=`<main class="layout repository-page"><div class="repo-head"><h1><a class="link" onclick="navigate('${escapeHtml(repo.owner)}')">${escapeHtml(repo.owner)}</a> / <b>${escapeHtml(repo.name)}</b></h1><span class="muted">${repo.private?'🔒 Private':'Public'}</span><span class="spacer"></span>${isOwner?'<button class="button" onclick="newFile()">＋ Add file</button><button class="button danger" onclick="deleteRepository()">Delete</button>':''}<button class="button" onclick="showCloneDialog()">Clone</button></div><p class="muted repository-description">${escapeHtml(repo.description||'')}</p><div class="tabs"><div class="tab ${state.view==='code'?'active':''}" onclick="setView('code')">Code</div><div class="tab ${state.view==='commits'?'active':''}" onclick="setView('commits')">Commits</div></div><div id="flash"></div><div id="repoContent"></div></main>`;if(state.view==='commits')await renderCommits();else if(state.filePath)await renderFile(isOwner);else await renderTree(isOwner)}catch(error){root.innerHTML=`<main class="layout"><h2>Repository unavailable</h2><p class="muted">${escapeHtml(error.message)}</p><button class="button" onclick="navigate('')">Back to repositories</button></main>`}}
 async function setView(view){state.view=view;state.filePath=null;await renderRepository()}
 async function renderTree(isOwner){const query=new URLSearchParams({branch:state.branch});if(state.path)query.set('path',state.path);const data=await api(`/api/repos/${encodeURIComponent(state.owner)}/${encodeURIComponent(state.repository)}/tree?${query}`);const parent=state.path.includes('/')?state.path.slice(0,state.path.lastIndexOf('/')):'';const rows=(state.path?`<div class="entry" oncontextmenu="showContextMenu(event,'tree','${escapeHtml(parent)}')"><span>📁</span><span class="file-name" onclick="openDirectory('${escapeHtml(parent)}')">..</span></div>`:'')+data.entries.filter(entry=>entry.name!=='.gitkeep').map(entry=>`<div class="entry" oncontextmenu="showContextMenu(event,'${entry.type}','${escapeHtml(entry.path)}')"><span>${entry.type==='tree'?'📁':'📄'}</span><span class="file-name" onclick="${entry.type==='tree'?`openDirectory('${escapeHtml(entry.path)}')`:`openFile('${escapeHtml(entry.path)}')`}">${escapeHtml(entry.name)}</span><span class="muted">${entry.type==='tree'?'Directory':''}</span></div>`).join('');document.getElementById('repoContent').innerHTML=`<div class="panel" oncontextmenu="showContextMenu(event,'tree','${escapeHtml(state.path)}')"><div class="panel-title"><select onchange="changeBranch(this.value)">${state.branches.map(branch=>`<option ${branch===state.branch?'selected':''}>${escapeHtml(branch)}</option>`).join('')}${!state.branches.length?`<option>${escapeHtml(state.branch)}</option>`:''}</select> <span class="crumb">${state.path?escapeHtml(state.path):'Repository files'}</span><span style="float:right" class="muted">${isOwner?'Right-click for file and folder actions':'Read-only'}</span></div>${rows||'<div class="entry muted">Empty directory. Right-click here to create a file or folder.</div>'}</div>`}
 async function changeBranch(branch){state.branch=branch;await renderTree(state.user&&state.user.username.toLowerCase()===state.owner.toLowerCase())}
